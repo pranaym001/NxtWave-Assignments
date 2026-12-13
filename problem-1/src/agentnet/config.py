@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_DB_PATH = str(Path(__file__).resolve().parents[2] / "agentnet.db")
+
+def _default_db_path() -> str:
+    if os.getenv("VERCEL"):
+        return str(Path(tempfile.gettempdir()) / "agentnet.db")
+    return str(Path(__file__).resolve().parents[2] / "agentnet.db")
+
+
+DEFAULT_DB_PATH = _default_db_path()
 
 
 @dataclass(frozen=True)
@@ -32,7 +40,7 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
-            db_path=os.getenv("AGENTNET_DB_PATH", DEFAULT_DB_PATH),
+            db_path=os.getenv("AGENTNET_DB_PATH") or _default_db_path(),
             llm_provider=os.getenv("AGENTNET_LLM_PROVIDER", "auto"),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
