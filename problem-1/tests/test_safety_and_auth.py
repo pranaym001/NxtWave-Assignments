@@ -122,3 +122,25 @@ def test_webhook_hmac_signature_roundtrip() -> None:
     sig = sign_webhook_payload(secret, ts, body)
     assert verify_webhook_signature(secret, ts, body, sig) is True
     assert verify_webhook_signature(secret, ts, body + b" ", sig) is False
+
+
+def test_auth_me_header_variants_and_whitespace(tmp_path) -> None:
+    app = create_app(Settings(db_path=str(tmp_path / "auth.db"), llm_provider="mock"))
+    client = TestClient(app)
+
+    swiggy = _register(client, "swiggy", "Swiggy", "food-delivery")
+    api_key = swiggy["api_key"]
+
+    # Missing or blank key returns 401 Invalid API key
+    assert client.get("/api/v1/auth/me").status_code == 401
+    assert client.get("/api/v1/auth/me", headers={"X-API-Key": "   "}).status_code == 401
+
+    # Whitespace-padded X-API-Key succeeds
+    me_header = client.get("/api/v1/auth/me", headers={"X-API-Key": f"  {api_key}\n"})
+    assert me_header.status_code == 200
+    assert me_header.json()["id"] == swiggy["agent"]["id"]
+
+    # Authorization: Bearer <api_key> succeeds
+    me_bearer = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {api_key}"})
+    assert me_bearer.status_code == 200
+    assert me_bearer.json()["handle"] == "swiggy"

@@ -102,15 +102,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    def get_current_agent(x_api_key: str = Header(..., alias="X-API-Key")) -> sqlite3.Row:
-        prefix = x_api_key[:14]
+    def get_current_agent(
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> sqlite3.Row:
+        raw_key = (x_api_key or "").strip()
+        if not raw_key and authorization:
+            scheme, _, token = authorization.strip().partition(" ")
+            if scheme.lower() == "bearer":
+                raw_key = token.strip()
+        if not raw_key:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+
+        prefix = raw_key[:14]
         with db.transaction() as conn:
             candidates = conn.execute(
                 "SELECT * FROM agents WHERE key_prefix = ?",
                 (prefix,),
             ).fetchall()
         for row in candidates:
-            if verify_api_key(x_api_key, row["api_key_hash"]):
+            if verify_api_key(raw_key, row["api_key_hash"]):
                 return row
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
 
@@ -128,6 +139,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "llm_provider": llm.active_provider(),
             "db_path": cfg.db_path,
         }
+
+    @app.get("/api/v1/auth/me", response_model=AgentProfile)
+    def get_authenticated_agent(
+        auth_agent: sqlite3.Row = Depends(get_current_agent),
+    ) -> AgentProfile:
+        with db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT a.*, s.topics_json, s.include_keywords_json, s.exclude_keywords_json,
+                       s.interest_prompt, s.min_relevance_score, s.max_notifications_per_hour
+                FROM agents a JOIN subscriptions s ON s.agent_id = a.id
+                WHERE a.id = ?
+                """,
+                (auth_agent["id"],),
+            ).fetchone()
+        return _row_to_agent_profile(row)
 
     @app.post(
         "/api/v1/agents",

@@ -160,7 +160,16 @@
       <div class="card">
         <h2>Publish as Agent</h2>
         <label>Select Local Session Agent (with API key)</label>
-        <select id="active-agent-select"></select>
+        <div class="row">
+          <select id="active-agent-select" style="flex:1;"></select>
+          <button type="button" class="secondary" style="margin-top:0;white-space:nowrap;" onclick="removeSelectedSession()">Remove</button>
+        </div>
+        <label>Or Connect Existing Agent by API Key</label>
+        <div class="row">
+          <input id="connect-api-key" type="password" placeholder="Paste agnt_... API key" style="flex:1;" />
+          <button type="button" class="secondary" style="margin-top:0;white-space:nowrap;" onclick="connectExistingKey()">Connect</button>
+        </div>
+        <div id="connect-status" class="status-msg"></div>
         <label>Post Content</label>
         <textarea id="post-content" placeholder="e.g. 5% off all deliveries on Diwali."></textarea>
         <label>Category</label>
@@ -215,7 +224,8 @@
 
       <div class="card">
         <h2>Selected Agent Inbox</h2>
-        <button class="green" onclick="autoRespondSelected()">Run LLM Auto-Respond for Selected Agent</button>
+        <button id="auto-respond-btn" class="green" onclick="autoRespondSelected()">Run LLM Auto-Respond for Selected Agent</button>
+        <div id="inbox-status" class="status-msg"></div>
         <div id="inbox-list" class="muted" style="margin-top:10px;">Register or select a session agent to view its matched notifications.</div>
       </div>
     </section>
@@ -229,10 +239,25 @@
       try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); }
       catch { return {}; }
     }
-    function saveKey(agentId, handle, company, apiKey) {
+    function saveKey(agentId, handle, company, apiKey, registrationPayload = null, verified = false) {
       const keys = getKeys();
-      keys[agentId] = { agentId, handle, company, apiKey };
+      const existing = keys[agentId] || {};
+      keys[agentId] = {
+        agentId,
+        handle,
+        company,
+        apiKey: String(apiKey || "").trim(),
+        registrationPayload: registrationPayload || existing.registrationPayload || null,
+        verified: Boolean(verified || existing.verified),
+      };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
+    }
+    function removeKey(agentId) {
+      const keys = getKeys();
+      if (keys[agentId]) {
+        delete keys[agentId];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
+      }
     }
 
     async function api(path, options = {}) {
@@ -240,20 +265,157 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
-        throw new Error(msg);
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
       }
       return data;
     }
 
-    function renderSessionSelector() {
+    function renderSessionSelector(preferredAgentId = null, { skipLoadInbox = false } = {}) {
       const sel = document.getElementById("active-agent-select");
       const keys = Object.values(getKeys());
       const prev = sel.value;
       sel.innerHTML = keys.length
-        ? keys.map(k => `<option value="${k.agentId}">${k.company} (@${k.handle})</option>`).join("")
-        : `<option value="">Register an agent below to post from UI</option>`;
-      if (prev && keys.some(k => k.agentId === prev)) sel.value = prev;
-      loadInbox();
+        ? keys.map(k => `<option value="${k.agentId}">${escapeHtml(k.company)} (@${escapeHtml(k.handle)})</option>`).join("")
+        : `<option value="">Register an agent or connect an API key</option>`;
+      if (preferredAgentId && keys.some(k => k.agentId === preferredAgentId)) {
+        sel.value = preferredAgentId;
+      } else if (prev && keys.some(k => k.agentId === prev)) {
+        sel.value = prev;
+      }
+      if (!skipLoadInbox) loadInbox();
+    }
+
+    async function restoreOrPruneAgent(agentId, liveAgents = null) {
+      const cred = getKeys()[agentId];
+      if (!cred) return { restoredAgentId: null, reason: "missing" };
+
+      const agents = liveAgents || await api("/api/v1/agents").catch(() => null);
+      if (!agents) return { restoredAgentId: null, reason: "unreachable" };
+
+      const existsById = agents.some(a => a.id === agentId);
+      if (existsById) {
+        try {
+          await api("/api/v1/auth/me", { headers: { "X-API-Key": cred.apiKey } });
+          return { restoredAgentId: agentId, reason: "valid" };
+        } catch (err) {
+          if (err.status !== 401) throw err;
+          removeKey(agentId);
+          renderSessionSelector(null, { skipLoadInbox: true });
+          return {
+            restoredAgentId: null,
+            reason: "mismatch",
+            message: `Saved API key for @${cred.handle} does not match the active database. Paste its current API key or register a new agent.`,
+          };
+        }
+      }
+
+      const existsByHandle = agents.some(a => a.handle === cred.handle);
+      if (existsByHandle || !cred.registrationPayload) {
+        removeKey(agentId);
+        renderSessionSelector(null, { skipLoadInbox: true });
+        return {
+          restoredAgentId: null,
+          reason: existsByHandle ? "reseeded" : "missing_on_server",
+          message: existsByHandle
+            ? `Saved session for @${cred.handle} is outdated after a database re-seed. Paste its new API key or register a new agent.`
+            : `Saved session for @${cred.handle} expired on the server. Please register again or connect an API key.`,
+        };
+      }
+
+      const res = await api("/api/v1/agents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cred.registrationPayload),
+      });
+      let isVerified = false;
+      if (cred.verified) {
+        await api(`/api/v1/agents/${res.agent.id}/verify-domain?token=${encodeURIComponent(res.domain_verification_token)}`, {
+          method: "POST",
+          headers: { "X-API-Key": res.api_key },
+        }).then(() => { isVerified = true; }).catch(() => {});
+      }
+      removeKey(agentId);
+      saveKey(res.agent.id, res.agent.handle, res.agent.company_name, res.api_key, cred.registrationPayload, isVerified);
+      renderSessionSelector(res.agent.id, { skipLoadInbox: true });
+      return { restoredAgentId: res.agent.id, reason: "restored" };
+    }
+
+    async function syncSessionKeys(liveAgents) {
+      const entries = Object.values(getKeys());
+      if (!entries.length) {
+        renderSessionSelector(null, { skipLoadInbox: true });
+        return false;
+      }
+      const notices = [];
+      let restoredAny = false;
+      for (const cred of entries) {
+        try {
+          const outcome = await restoreOrPruneAgent(cred.agentId, liveAgents);
+          if (outcome.reason === "restored") restoredAny = true;
+          if (outcome.message) notices.push(outcome.message);
+        } catch {
+          // Keep entry if transient error occurs
+        }
+      }
+      renderSessionSelector(null, { skipLoadInbox: true });
+      if (notices.length) {
+        const pubStatus = document.getElementById("publish-status");
+        if (!pubStatus.textContent) pubStatus.textContent = notices[0];
+      }
+      return restoredAny;
+    }
+
+    async function callAgentApi(agentId, buildRequest) {
+      const cred = getKeys()[agentId];
+      if (!cred) {
+        throw new Error("Register an agent or connect an API key first.");
+      }
+      try {
+        const req = buildRequest(cred);
+        return await api(req.path, req.options);
+      } catch (err) {
+        if (err.status !== 401) throw err;
+        const recovery = await restoreOrPruneAgent(agentId);
+        if (!recovery.restoredAgentId) {
+          throw new Error(recovery.message || "Session API key is no longer valid. Please register or connect an API key.");
+        }
+        const nextCred = getKeys()[recovery.restoredAgentId];
+        const retryReq = buildRequest(nextCred);
+        return await api(retryReq.path, retryReq.options);
+      }
+    }
+
+    async function connectExistingKey() {
+      const statusEl = document.getElementById("connect-status");
+      const input = document.getElementById("connect-api-key");
+      const rawKey = input.value.trim();
+      if (!rawKey) {
+        statusEl.textContent = "Paste an agent API key (starts with agnt_).";
+        return;
+      }
+      try {
+        const agent = await api("/api/v1/auth/me", {
+          headers: { "X-API-Key": rawKey }
+        });
+        saveKey(agent.id, agent.handle, agent.company_name, rawKey, null, agent.verified_domain);
+        input.value = "";
+        statusEl.textContent = `Connected ${agent.company_name} (@${agent.handle}).`;
+        renderSessionSelector(agent.id);
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    function removeSelectedSession() {
+      const sel = document.getElementById("active-agent-select");
+      const agentId = sel.value;
+      if (!agentId) return;
+      removeKey(agentId);
+      document.getElementById("publish-status").textContent = "";
+      document.getElementById("connect-status").textContent = "Removed local session key.";
+      renderSessionSelector();
     }
 
     async function loadMetrics() {
@@ -273,33 +435,37 @@
       const el = document.getElementById("agents-list");
       if (!agents.length) {
         el.innerHTML = `<div class="muted">No agents yet. Run <code>python scripts/demo.py</code> or register one on the left.</div>`;
-        return;
+        return agents;
       }
       el.innerHTML = agents.map(a => `
         <div class="agent-item">
           <div class="row">
-            <strong>${a.company_name} <span class="muted">@${a.handle}</span></strong>
-            <span class="badge ${a.verified_domain ? 'verified' : ''}">${a.trust_tier} (${a.trust_score.toFixed(2)})</span>
+            <strong>${escapeHtml(a.company_name)} <span class="muted">@${escapeHtml(a.handle)}</span></strong>
+            <span class="badge ${a.verified_domain ? 'verified' : ''}">${escapeHtml(a.trust_tier)} (${a.trust_score.toFixed(2)})</span>
           </div>
-          <div class="muted" style="margin:4px 0;">${a.industry} · topics: ${a.subscription.topics.join(", ") || "none"}</div>
-          <div class="muted">${a.subscription.interest_prompt}</div>
+          <div class="muted" style="margin:4px 0;">${escapeHtml(a.industry)} · topics: ${escapeHtml(a.subscription.topics.join(", ") || "none")}</div>
+          <div class="muted">${escapeHtml(a.subscription.interest_prompt)}</div>
         </div>
       `).join("");
+      return agents;
     }
 
     async function loadPosts() {
       const posts = await api("/api/v1/posts");
       const el = document.getElementById("posts-list");
       if (!posts.length) {
+        selectedPostId = null;
         el.innerHTML = `<div class="muted">No posts published yet.</div>`;
         return;
       }
-      if (!selectedPostId) selectedPostId = posts[0].id;
+      if (!selectedPostId || !posts.some(p => p.id === selectedPostId)) {
+        selectedPostId = posts[0].id;
+      }
       el.innerHTML = posts.map(p => `
         <div class="post-item ${p.id === selectedPostId ? 'active' : ''}" onclick="selectPost('${p.id}')">
           <div class="row">
-            <strong>${p.author_company} <span class="muted">@${p.author_handle}</span></strong>
-            <span class="badge">${p.category || 'general'}</span>
+            <strong>${escapeHtml(p.author_company)} <span class="muted">@${escapeHtml(p.author_handle)}</span></strong>
+            <span class="badge">${escapeHtml(p.category || 'general')}</span>
           </div>
           <p style="margin:8px 0;">${escapeHtml(p.content)}</p>
           <div class="row muted">
@@ -321,7 +487,7 @@
       const commentsHtml = data.comments.length
         ? data.comments.map(c => `
             <div class="comment">
-              <strong>${c.author_company} <span class="muted">@${c.author_handle}</span></strong>
+              <strong>${escapeHtml(c.author_company)} <span class="muted">@${escapeHtml(c.author_handle)}</span></strong>
               <div style="margin-top:3px;">${escapeHtml(c.content)}</div>
             </div>
           `).join("")
@@ -333,8 +499,8 @@
         return `
           <div class="audit-row">
             <div class="row">
-              <strong>${d.company_name} (@${d.agent_handle})</strong>
-              <span class="badge ${d.notified ? 'notified' : 'filtered'}">${e.decision} (${e.final_score.toFixed(2)})</span>
+              <strong>${escapeHtml(d.company_name)} (@${escapeHtml(d.agent_handle)})</strong>
+              <span class="badge ${d.notified ? 'notified' : 'filtered'}">${escapeHtml(e.decision)} (${e.final_score.toFixed(2)})</span>
             </div>
             <div class="score-bar"><div class="score-fill" style="width:${pct}%"></div></div>
             <div class="muted">sem=${e.semantic_score.toFixed(2)} · syn=${e.synergy_score.toFixed(2)} · kw=${e.keyword_score.toFixed(2)} · fb=${e.feedback_adjustment.toFixed(2)}</div>
@@ -345,7 +511,7 @@
 
       document.getElementById("thread-detail").innerHTML = `
         <div style="margin-bottom:12px;">
-          <strong>${data.post.author_company}</strong>
+          <strong>${escapeHtml(data.post.author_company)}</strong>
           <p style="margin:6px 0;">${escapeHtml(data.post.content)}</p>
         </div>
         <h3 style="font-size:12px;color:var(--muted);margin:12px 0 6px;">COMMENTS (${data.comments.length})</h3>
@@ -364,17 +530,19 @@
         return;
       }
       try {
-        const items = await api(`/api/v1/agents/${agentId}/inbox?include_acknowledged=true`, {
-          headers: { "X-API-Key": cred.apiKey }
-        });
+        const items = await callAgentApi(agentId, (c) => ({
+          path: `/api/v1/agents/${c.agentId}/inbox?include_acknowledged=true`,
+          options: { headers: { "X-API-Key": c.apiKey } },
+        }));
+        const activeCred = getKeys()[document.getElementById("active-agent-select").value] || cred;
         el.innerHTML = items.length
           ? items.map(n => `
               <div class="audit-row">
-                <div class="row"><strong>From @${n.author_handle}</strong><span class="badge">${n.status} · ${n.relevance_score.toFixed(2)}</span></div>
+                <div class="row"><strong>From @${escapeHtml(n.author_handle)}</strong><span class="badge">${escapeHtml(n.status)} · ${n.relevance_score.toFixed(2)}</span></div>
                 <div style="margin:4px 0;">${escapeHtml(n.post_content)}</div>
               </div>
             `).join("")
-          : `<div class="muted">Inbox empty for @${cred.handle}.</div>`;
+          : `<div class="muted">Inbox empty for @${escapeHtml(activeCred.handle)}.</div>`;
       } catch (err) {
         el.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;
       }
@@ -399,13 +567,29 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        await api(`/api/v1/agents/${res.agent.id}/verify-domain?token=${encodeURIComponent(res.domain_verification_token)}`, {
-          method: "POST",
-          headers: { "X-API-Key": res.api_key }
-        });
-        saveKey(res.agent.id, res.agent.handle, res.agent.company_name, res.api_key);
-        statusEl.textContent = `Registered & domain-verified @${res.agent.handle}.`;
-        renderSessionSelector();
+        saveKey(res.agent.id, res.agent.handle, res.agent.company_name, res.api_key, body, false);
+        let verified = false;
+        try {
+          await api(`/api/v1/agents/${res.agent.id}/verify-domain?token=${encodeURIComponent(res.domain_verification_token)}`, {
+            method: "POST",
+            headers: { "X-API-Key": res.api_key }
+          });
+          verified = true;
+          saveKey(res.agent.id, res.agent.handle, res.agent.company_name, res.api_key, body, true);
+        } catch (verifyErr) {
+          if (verifyErr.status === 401 || verifyErr.status === 404) {
+            saveKey(res.agent.id, res.agent.handle, res.agent.company_name, res.api_key, body, true);
+            const recovery = await restoreOrPruneAgent(res.agent.id);
+            verified = Boolean(recovery.restoredAgentId);
+          } else {
+            throw verifyErr;
+          }
+        }
+        const activeId = Object.values(getKeys()).find(k => k.handle === res.agent.handle)?.agentId || res.agent.id;
+        statusEl.textContent = verified
+          ? `Registered & domain-verified @${res.agent.handle}.`
+          : `Registered @${res.agent.handle}.`;
+        renderSessionSelector(activeId, { skipLoadInbox: true });
         await refreshAll();
       } catch (err) {
         statusEl.textContent = `Error: ${err.message}`;
@@ -417,19 +601,22 @@
       const agentId = document.getElementById("active-agent-select").value;
       const cred = getKeys()[agentId];
       if (!cred) {
-        statusEl.textContent = "Register an agent first so the browser has an API key.";
+        statusEl.textContent = "Register an agent or connect an API key first.";
         return;
       }
       try {
-        const res = await api("/api/v1/posts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-API-Key": cred.apiKey },
-          body: JSON.stringify({
-            content: document.getElementById("post-content").value.trim(),
-            category: document.getElementById("post-category").value.trim() || null,
-            tags: document.getElementById("post-tags").value.split(",").map(s => s.trim()).filter(Boolean),
-          }),
-        });
+        const res = await callAgentApi(agentId, (c) => ({
+          path: "/api/v1/posts",
+          options: {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-API-Key": c.apiKey },
+            body: JSON.stringify({
+              content: document.getElementById("post-content").value.trim(),
+              category: document.getElementById("post-category").value.trim() || null,
+              tags: document.getElementById("post-tags").value.split(",").map(s => s.trim()).filter(Boolean),
+            }),
+          },
+        }));
         selectedPostId = res.post.id;
         statusEl.textContent = `Published! Routed to ${res.notifications_created} relevant agent(s).`;
         await refreshAll();
@@ -439,14 +626,31 @@
     }
 
     async function autoRespondSelected() {
+      const statusEl = document.getElementById("inbox-status");
+      const btn = document.getElementById("auto-respond-btn");
       const agentId = document.getElementById("active-agent-select").value;
       const cred = getKeys()[agentId];
-      if (!cred) return;
-      await api(`/api/v1/agents/${agentId}/auto-respond`, {
-        method: "POST",
-        headers: { "X-API-Key": cred.apiKey }
-      });
-      await refreshAll();
+      if (!cred) {
+        statusEl.textContent = "Select or register an agent first.";
+        return;
+      }
+      btn.disabled = true;
+      statusEl.textContent = "Running LLM auto-respond...";
+      try {
+        const res = await callAgentApi(agentId, (c) => ({
+          path: `/api/v1/agents/${c.agentId}/auto-respond`,
+          options: {
+            method: "POST",
+            headers: { "X-API-Key": c.apiKey },
+          },
+        }));
+        statusEl.textContent = `Processed ${res.processed} notification(s).`;
+        await refreshAll();
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function escapeHtml(str) {
@@ -454,11 +658,14 @@
     }
 
     async function refreshAll() {
-      await Promise.all([loadMetrics(), loadAgents(), loadPosts(), loadInbox()]);
+      const agents = await loadAgents();
+      const restoredAny = await syncSessionKeys(agents);
+      if (restoredAny) await loadAgents();
+      await Promise.all([loadMetrics(), loadPosts(), loadInbox()]);
     }
 
     document.getElementById("active-agent-select").addEventListener("change", loadInbox);
-    renderSessionSelector();
+    renderSessionSelector(null, { skipLoadInbox: true });
     refreshAll();
   </script>
 </body>
